@@ -1,4 +1,9 @@
 {
+	"scanQuick": "Quick Scan (metadata)",
+	"scanFull": "Full Scan (metadata)",
+	"scanRetry": "Retry Failed",
+	"scanAchievements": "Refresh achievements",
+	"scanInvalidModule": "This module is unavailable",
 	"scanLast": "Last scan",
 	"scanNone": "No scan completed yet",
 	"scanCompleted": "Completed",

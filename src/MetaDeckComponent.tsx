@@ -1,3 +1,4 @@
+import { metadataScanState, scanFailureReason, type ScanMode } from "./scanReport";
 import {useMetaDeckState, type Modules} from "./MetaDeckState";
 import {FC, useEffect, useState, type CSSProperties, type ReactElement} from "react";
 import {useTranslations} from "./useTranslations";
@@ -16,7 +17,7 @@ const SettingsButton: FC = () =>
 			onClick={() =>
 			{
 				Navigation.CloseSideMenus();
-				Navigation.Navigate("/metadeck/settings");
+				Navigation.Navigate("/metadeck-core/settings");
 			}}
 		>
 			<div style={{ width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
@@ -27,22 +28,22 @@ const SettingsButton: FC = () =>
 	);
 };
 
-const RefreshButton: FC = () =>
+const RefreshButton: FC<{mode: ScanMode, label: string, disabled?: boolean}> = ({mode, label, disabled}) =>
 {
-	const t = useTranslations();
 	const { refresh } = useMetaDeckState();
 
 	return (
 		<ButtonItem
 			layout="below"
+			disabled={disabled}
 			onClick={() => 
 			{
-				void refresh();
+				void refresh(mode);
 			}}
 		>
 			<div style={{ width: "100%", display: "flex", justifyContent: "space-between", alignItems: "center", gap: 10 }}>
 				<FaSync />
-				<span style={{ marginLeft: "auto", textAlign: "right", width: "100%" }}>{t("refresh")}</span>
+				<span style={{ marginLeft: "auto", textAlign: "right", width: "100%" }}>{label}</span>
 			</div>
 		</ButtonItem>
 	);
@@ -99,7 +100,7 @@ const LoadingProgressBar: FC = () =>
 			description={
 				<div style={css} className="ProgressBarDescription_debug">
 					{(loadingData.currentModule?.error) ? <>{t("error")}<br /></> : undefined}
-					{loadingData.currentModule?.error ? <>{loadingData.currentModule.error.name}<br />{loadingData.currentModule.error.stack}</> : loadingData.currentModule?.description}
+					{loadingData.currentModule?.error ? <>{scanFailureReason(loadingData.currentModule.error)}</> : loadingData.currentModule?.description}
 				</div>}
 			bottomSeparator="none"
 		/>
@@ -205,7 +206,7 @@ const ModulesList: FC = () => {
 										)}</div>}
 										onActivate={() => {
 											Navigation.CloseSideMenus();
-											Navigation.Navigate(`/metadeck/${modules[active].identifier}`);
+											Navigation.Navigate(`/metadeck-core/provider/${modules[active].identifier}`);
 										}}
 										onButtonDown={handleBack}>
 									</Field>
@@ -219,8 +220,13 @@ const ModulesList: FC = () => {
 };
 
 export const MetaDeckComponent: FC = () => {
-	const { loadingData } = useMetaDeckState();
-
+	const { loadingData, settings } = useMetaDeckState();
+	const t = useTranslations();
+	const pending = Object.values(metadataScanState(settings.cacheData.metadataScan, settings.cacheData.lastScan).pending);
+	const report = settings.cacheData.lastScan;
+	const [page, setPage] = useState(0);
+	const pageSize = 5;
+	const current = Math.min(page, Math.max(0, Math.ceil(pending.length / pageSize) - 1));
 	return (
 		<PanelSection>
 			{
@@ -230,8 +236,18 @@ export const MetaDeckComponent: FC = () => {
 						<SettingsButton />
 					</PanelSectionRow>
 					<PanelSectionRow>
-						<RefreshButton />
+						<RefreshButton mode="quick" label={t("scanQuick")} />
 					</PanelSectionRow>
+					<PanelSectionRow><RefreshButton mode="full" label={t("scanFull")} /></PanelSectionRow>
+					<PanelSectionRow><RefreshButton mode="retry" label={t("scanRetry") + " (" + pending.length + ")"} disabled={!pending.length} /></PanelSectionRow>
+					<PanelSectionRow><RefreshButton mode="achievements" label={t("scanAchievements")} />
+					</PanelSectionRow>
+                    <PanelSectionRow>
+                        <Field label={t("scanLast")} description={report ? [new Date(report.finishedAt ?? report.startedAt).toLocaleString() + (report.mode ? " · " + report.mode : ""), ...(report.interrupted ? [report.interrupted] : []), ...report.modules.map(m => m.module + ": " + m.passed + " " + t("scanPassed") + " · " + m.failures.length + " " + t("scanFailed") + " · " + m.noMatch + " " + t("scanNoMatch"))].join("\n") : t("scanNone")} />
+                    </PanelSectionRow>
+                    {pending.slice(current * pageSize, (current + 1) * pageSize).map(f => <PanelSectionRow key={f.appId}><Field label={f.game} description={f.reason} /></PanelSectionRow>)}
+                    {current > 0 && <PanelSectionRow><ButtonItem onClick={() => setPage(current - 1)}>{t("scanPrevious")}</ButtonItem></PanelSectionRow>}
+                    {(current + 1) * pageSize < pending.length && <PanelSectionRow><ButtonItem onClick={() => setPage(current + 1)}>{t("scanNext")}</ButtonItem></PanelSectionRow>}
 					<PanelSectionRow>
 						<CacheButton />
 					</PanelSectionRow>

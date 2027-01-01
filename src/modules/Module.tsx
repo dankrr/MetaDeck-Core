@@ -1,4 +1,4 @@
-import { scanFailureReason, type ModuleScanReport } from "../scanReport";
+import { scanFailureReason, type ModuleScanReport, type ScanFailure } from "../scanReport";
 import {Provider, ProviderCache, ProviderConfig, type ProviderIdentifier} from "./Provider";
 import {MetadataCache, MetadataConfig} from "./metadata/MetadataModule";
 import {AsyncMountable, Mounts} from "../System";
@@ -458,27 +458,56 @@ export abstract class Module<
 		}
 	}
 
-	async refresh(report: ModuleScanReport): Promise<void>{
+    // For an explicit metadata scan: commit successful results only. An outage or
+    // no match never destroys the previous usable record, or its provider identity.
+    private async refetchMetadataForScan(appId: number): Promise<Data | undefined> {
+        const previousProvider = this.dataProviders[appId];
+        const previousData = this.getCachedData(appId);
+        try {
+            const result = await this.fetchDataNotCached(appId);
+            if (!result?.[1]) {
+                if (previousProvider !== undefined) this.dataProviders[appId] = previousProvider;
+                else delete this.dataProviders[appId];
+                if (!this.hasData(appId)) this.cacheData(appId, null);
+                return undefined;
+            }
+            const [provider, data] = result;
+            await this.provideAdditional(appId, data);
+            this.cacheData(appId, data);
+            if (provider) this.dataProviders[appId] = provider as any;
+            else delete this.dataProviders[appId];
+            await this.apply(appId);
+            return data;
+        } catch (error) {
+            if (previousData !== undefined) this.cacheData(appId, previousData);
+            else { delete this.data[appId]; delete this.notCachedData[appId]; }
+            if (previousProvider !== undefined) this.dataProviders[appId] = previousProvider;
+            else delete this.dataProviders[appId];
+            throw error;
+        }
+    }
+
+	async refresh(report: ModuleScanReport, selected: number[] = this.apps, forceMetadata = false, onResult?: (id: number, failure: ScanFailure | undefined, matched: boolean) => void): Promise<void>{
 		const self = this;
-		const apps = [...new Set(this.apps)];
+		const apps = [...new Set(selected)];
 		report.total = apps.length;
 		await this.state.settings.runInDisabledSaveState(async () => {
 			//@ts-ignore
 			await new PromisePool(function* () {
 				for (const appId of apps)
-					yield self.refreshDataForApp(appId, report);
+					yield self.refreshDataForApp(appId, report, forceMetadata, onResult);
 			}, 4).start();
 		});
 		await this.saveCache();
 	}
 
-	private async refreshDataForApp(appId: number, report: ModuleScanReport): Promise<void>{
+	private async refreshDataForApp(appId: number, report: ModuleScanReport, forceMetadata: boolean, onResult?: (id: number, failure: ScanFailure | undefined, matched: boolean) => void): Promise<void>{
 		const progress = this.state.loadingData.currentModule;
 		let game = "App " + appId;
 		try {
 			const overview = appStore.GetAppOverviewByAppID(appId);
 			game = overview?.display_name || game;
-			const data = await this.fetchDataAsync(appId);
+			const data = forceMetadata ? await this.refetchMetadataForScan(appId) : await this.fetchDataAsync(appId);
 			if (progress) {
 				progress.game = game;
 				progress.description = data
@@ -487,9 +516,12 @@ export abstract class Module<
 			}
 			if (data) report.passed++;
 			else report.noMatch++;
+			onResult?.(appId, undefined, !!data);
 		} catch (error) {
 			const reason = scanFailureReason(error);
-			report.failures.push({appId, game, reason});
+			const failure = {appId, game, reason};
+			report.failures.push(failure);
+			onResult?.(appId, failure, false);
 			this.logger.warn(`Scan failed: ${this.identifier}, ${game} (${appId}): ${reason}`);
 			if (progress) {
 				progress.game = game;

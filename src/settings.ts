@@ -18,10 +18,11 @@ export type ConfigData = {
 	resolvers: ResolverConfigs;
 }
 
-import type { ScanReport } from "./scanReport";
+import type { ScanReport, MetadataScanState } from "./scanReport";
 
 export type CacheData = {
 	lastScan?: ScanReport;
+	metadataScan?: MetadataScanState;
 	version: string; // Plugin version
 	modules: ModuleCaches;
 	resolvers: ResolverCaches;

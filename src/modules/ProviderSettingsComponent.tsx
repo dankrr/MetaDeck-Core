@@ -18,6 +18,7 @@ export const ProviderSettingsComponent: FC = () => {
 	const {module} = useParams<{ module: keyof Modules }>();
 	const pages: SidebarNavigationPage[] = [];
 
+	if (!state.modules[module]) return <DialogBody><Field label={t("scanInvalidModule")} /></DialogBody>;
 	for (let provider of state.modules[module].providers){
 		const [enabled, setEnabled] = useState(provider.enabled);
 		const [excluded, setExcluded] = useState(provider.excludedAppsSelf);

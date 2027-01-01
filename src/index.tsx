@@ -109,13 +109,13 @@ export default definePlugin(() => {
 		}
 	};
 
-	mounts.addPageMount("/metadeck/settings", () =>
+	mounts.addPageMount("/metadeck-core/settings", () =>
 		<MetaDeckStateContextProvider metaDeckState={state}>
 			<SettingsComponent/>
 		</MetaDeckStateContextProvider>
 	);
 
-	mounts.addPageMount("/metadeck/:module", () =>
+	mounts.addPageMount("/metadeck-core/provider/:module", () =>
 		<MetaDeckStateContextProvider metaDeckState={state}>
 			<ProviderSettingsComponent/>
 		</MetaDeckStateContextProvider>

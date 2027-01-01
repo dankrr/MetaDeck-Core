@@ -43,7 +43,7 @@ class Logger
 	}
 	get debug(): (...args: any[]) => void
 	{
-		return this._debug;
+		return () => {};
 	}
 	get error(): (...args: any[]) => void
 	{
@@ -62,7 +62,6 @@ class Logger
 
 	private _log = log.bind(this)(this.name).bind(this);
 
-	private _debug = debug.bind(this)(this.name).bind(this);
 
 	private _error = error.bind(this)(this.name).bind(this);
 

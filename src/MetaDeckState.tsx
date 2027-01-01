@@ -1,4 +1,4 @@
-import { scanFailureReason, type ScanReport, type ModuleScanReport } from "./scanReport";
+import { scanFailureReason, metadataFingerprint, metadataScanState, selectMetadataApps, type ScanMode, type ScanReport, type ModuleScanReport } from "./scanReport";
 import {createContext, FC, PropsWithChildren, useContext, useEffect, useState} from "react";
 import {Settings} from "./settings";
 import {t} from "./useTranslations";
@@ -116,7 +116,7 @@ export interface MetaDeckStateContext
 	onExcludedChange(oldExcluded: number[], newExcluded: number[]): Promise<void>,
 
 	clear(): Promise<void>,
-	refresh(): Promise<void>,
+	refresh(mode?: ScanMode): Promise<void>,
 }
 
 class GlobalLoadingDataImpl implements GlobalLoadingData
@@ -409,7 +409,7 @@ export class MetaDeckState implements AsyncMountable{
 			onExcludedChange: (oldExcluded: number[], newExcluded: number[]) => this.onExcludedChange(oldExcluded, newExcluded),
 			
 			clear: () => this.clear(),
-			refresh: () => this.refresh()
+			refresh: (mode) => this.refresh(mode)
 		};
 	}
 
@@ -479,12 +479,15 @@ export class MetaDeckState implements AsyncMountable{
 		return this.settings.writeSettings();
 	}
 
-	async refresh(): Promise<void>
+	async refresh(mode?: ScanMode): Promise<void>
 	{
 		if (this.loadingData.loading) return;
-		const report: ScanReport = {startedAt: new Date().toISOString(), modules: []};
+		const report: ScanReport = {mode, startedAt: new Date().toISOString(), modules: []};
 		this.loadingData.activeScan = report;
-		const modules = (Object.values(this.modules) as Module<any, any, any>[]).filter(mod => mod.isValid);
+		const modules = (Object.values(this.modules) as Module<any, any, any>[]).filter(mod => mod.isValid && (!mode || mod.identifier === (mode === "achievements" ? "achievements" : "metadata")));
+		const metadataState = metadataScanState(this.settings.cacheData.metadataScan, this.settings.cacheData.lastScan);
+		this.settings.cacheData.metadataScan = metadataState;
+		const fingerprint = (id: number) => metadataFingerprint(appStore.GetAppOverviewByAppID(id)?.display_name ?? "");
 		toasterToast(t("refreshingData"));
 		this.loadingData.loading = true;
 		this.loadingData.total = modules.length;
@@ -492,7 +495,9 @@ export class MetaDeckState implements AsyncMountable{
 		try {
 			await this.settings.runInDisabledSaveState(async () => {
 				for (const module of modules) {
-					const result: ModuleScanReport = {module: module.identifier, total: module.apps.length, passed: 0, noMatch: 0, failures: []};
+					const metadataMode = mode !== undefined && mode !== "achievements" && module.identifier === "metadata";
+					const selected = metadataMode ? selectMetadataApps(mode!, module.apps, metadataState, fingerprint, id => module.hasCachedData(id), id => module.hasData(id), Date.now()) : module.apps;
+					const result: ModuleScanReport = {module: module.identifier, total: new Set(selected).size, passed: 0, noMatch: 0, failures: []};
 					report.modules.push(result);
 					this.loadingData.module = module.identifier;
 					const progress = this.loadingData.currentModule;
@@ -501,7 +506,15 @@ export class MetaDeckState implements AsyncMountable{
 						progress.total = result.total;
 						progress.processed = 0;
 					}
-					await module.refresh(result);
+					await module.refresh(result, selected, metadataMode, module.identifier === "metadata" ? (id, failure, matched) => {
+						if (failure) metadataState.pending[id] = failure;
+						else {
+							delete metadataState.pending[id];
+							metadataState.fingerprints[id] = fingerprint(id);
+							if (matched) delete metadataState.unmatchedCheckedAt[id];
+							else metadataState.unmatchedCheckedAt[id] = Date.now();
+						}
+					} : undefined);
 					if (progress) {
 						progress.error = undefined;
 						progress.game = t("initializing");

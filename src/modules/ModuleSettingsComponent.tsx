@@ -58,7 +58,7 @@ export const ModuleSettingsComponent: FC<ModuleSettingsProps> = ({module}) => {
 					<DialogButton
 						onClick={() => {
 							Navigation.CloseSideMenus();
-							Navigation.Navigate(`/metadeck/${module.identifier}`);
+							Navigation.Navigate(`/metadeck-core/provider/${module.identifier}`);
 						}}>
 						{t("settingsProvider")}
 					</DialogButton>
