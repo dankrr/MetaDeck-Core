@@ -1,0 +1,13 @@
+const assert = require('node:assert/strict'), fs=require('node:fs'), vm=require('node:vm');
+const src=fs.readFileSync('dist/index.js','utf8');
+const start=src.indexOf('function pruneRemovedIntegrations('), end=src.indexOf('\nclass Settings',start);
+assert(start>=0&&end>start);
+const prune=vm.runInNewContext(src.slice(start,end)+'\npruneRemovedIntegrations');
+let config={modules:{metadata:{providers:{steam:{enabled:true},lizardbyte:{enabled:true},gog:{enabled:true}},providers_overrides:{1:'gog',2:'steam'}},achievements:{providers:{ra:{api_key:'test-key',username:'test'},eaapp:{}}},compatdata:{}},resolvers:{ra:{},gog_heroic:{}}};
+const defs={modules:{metadata:{providers:{steam:{},lizardbyte:{}}},achievements:{providers:{ra:{}}}},resolvers:{ra:{}}};
+prune(config,defs);assert.equal(config.modules.achievements.providers.ra.api_key,'test-key');assert(!config.modules.compatdata);assert(!config.modules.metadata.providers.gog);assert.equal(config.modules.metadata.providers_overrides[2],'steam');assert(!config.resolvers.gog_heroic);
+const cache={modules:{metadata:{providers:{steam:{},gog:{}},data:{1:{title:'Keep'},2:{title:'Remove'},3:null},data_providers:{1:'steam',2:'gog'}},achievements:{providers:{ra:{}},data:{4:{groups:[]}},data_providers:{4:'ra'}}},resolvers:{ra:{hashes:{4:'dummy'}}}};
+prune(cache,defs);assert.equal(cache.modules.metadata.data[1].title,'Keep');assert(!(2 in cache.modules.metadata.data));assert(3 in cache.modules.metadata.data);assert.deepEqual(cache.modules.achievements.data[4],{groups:[]});assert.equal(cache.resolvers.ra.hashes[4],'dummy');
+for (const name of ['CompatdataModule','GOGMetadataProvider','EAAppMetadataProvider','XeniaAchievementsProvider','RPCS3AchievementsProvider','ShadPS4AchievementsProvider','Vita3KAchievementsProvider'])assert(!src.includes('class '+name+' '),name+' present in bundle');
+for(const name of ['SteamMetadataProvider','LizardByteGameDBMetadataProvider','RetroAchievementsAchievementsProvider','GameTDBMetadataProvider','TitleDbMetadataProvider'])assert(src.includes('class '+name+' '),name+' absent');
+console.log('PASS: retained providers, omitted launcher/performance/trophy classes, config/cache migration preserves RA and valid metadata.');

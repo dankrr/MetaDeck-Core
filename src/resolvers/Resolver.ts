@@ -1,0 +1,146 @@
+import {Module} from "../modules/Module";
+import {AsyncMountable} from "../System";
+import {MetaDeckState} from "../MetaDeckState";
+import {ID} from "../Interfaces";
+import type { ReactNode } from "react";
+import type { MultiIdRPCS3ResolverConfig, MultiIdRPCS3ResolverCache } from "../resolvers/MultiId/SerialStation/MultiIdRPCS3Resolver";
+import type { RetroAchievementsResolverConfig, RetroAchievementsResolverCache } from "../resolvers/RetroAchievementsResolver";
+import type { RyujinxSerialResolverConfig, RyujinxSerialResolverCache } from "../resolvers/RyujinxSerialResolver";
+import type { RyujinxTitleIdResolverConfig, RyujinxTitleIdResolverCache } from "../resolvers/RyujinxTitleIdResolver";
+import type { XeniaResolverConfig, XeniaResolverCache } from "../resolvers/XeniaResolver";
+import type { MultiIdCemuResolverConfig, MultiIdCemuResolverCache } from "../resolvers/MultiId/MultiIdCemuResolver";
+import type { MultiIdDolphinResolverConfig, MultiIdDolphinResolverCache } from "../resolvers/MultiId/MultiIdDolphinResolver";
+import type { MultiIdPCSX2ResolverConfig, MultiIdPCSX2ResolverCache } from "../resolvers/MultiId/SerialStation/MultiIdPCSX2Resolver";
+import type { Provider } from "../modules/Provider";
+import { merge } from "lodash-es";
+import { Settings } from "../settings";
+import type { XeniaMarketplaceResolverCache, XeniaMarketplaceResolverConfig } from "../resolvers/XeniaMarketplaceResolver";
+import type { MultiIdShadPS4ResolverCache, MultiIdShadPS4ResolverConfig } from "../resolvers/MultiId/SerialStation/MultiIdShadPS4Resolver";
+import type { FlatpakResolverCache, FlatpakResolverConfig } from "../resolvers/FlatpakResolver";
+
+export interface ResolverConfig{
+	
+}
+
+export interface ResolverCache{
+
+}
+
+export interface ResolverConfigs{
+	ra: RetroAchievementsResolverConfig;
+
+	pcsx2: MultiIdPCSX2ResolverConfig;
+	rpcs3: MultiIdRPCS3ResolverConfig;
+	shadps4: MultiIdShadPS4ResolverConfig;
+	shadps4_npwr: MultiIdShadPS4ResolverConfig;
+
+	xenia: XeniaResolverConfig;
+	xenia_marketplace: XeniaMarketplaceResolverConfig;
+
+	dolphin: MultiIdDolphinResolverConfig;
+	cemu: MultiIdCemuResolverConfig;
+	ryujinx_titleid: RyujinxTitleIdResolverConfig;
+	ryujinx_serial: RyujinxSerialResolverConfig;
+
+	
+
+	flatpak: FlatpakResolverConfig;
+}
+
+export interface ResolverCaches{
+	ra: RetroAchievementsResolverCache;
+
+	pcsx2: MultiIdPCSX2ResolverCache;
+	rpcs3: MultiIdRPCS3ResolverCache;
+	shadps4: MultiIdShadPS4ResolverCache;
+	shadps4_npwr: MultiIdShadPS4ResolverCache;
+
+	xenia: XeniaResolverCache; // Shares cache
+	xenia_marketplace: XeniaMarketplaceResolverCache;
+
+	dolphin: MultiIdDolphinResolverCache;
+	cemu: MultiIdCemuResolverCache;
+	ryujinx_titleid: RyujinxTitleIdResolverCache;
+	ryujinx_serial: RyujinxSerialResolverCache; // Shares cache
+
+
+
+	flatpak: FlatpakResolverCache;
+}
+
+export type ResolverIdentifier = keyof ResolverConfigs & keyof ResolverCaches;
+
+export abstract class Resolver<Identifier extends ResolverIdentifier> implements AsyncMountable{
+	private readonly _state: MetaDeckState;
+	get state(): MetaDeckState{
+		return this._state;
+	}
+
+	abstract identifier: Identifier;
+
+	get config(){
+		return this.state.settings.config.resolvers[this.identifier];
+	}
+
+	get cache(){
+		return this.state.settings.cache.resolvers[this.identifier];
+	}
+	set cache(cache: ResolverCaches[Identifier]){
+		this.state.settings.cache.resolvers[this.identifier] = cache;
+	}
+
+	constructor(state: MetaDeckState){
+		state.mounts.addMount(this);
+		this._state = state;
+	}
+
+	mount(): Promise<void>{
+		return Promise.resolve();
+	}
+
+	dismount(): Promise<void>
+	{
+		return Promise.resolve();
+	}
+
+	isEnabled(provider: Provider<any, any>): boolean{
+		return provider.config.resolvers[this.identifier].enabled;
+	}
+	setEnabled(provider: Provider<any, any>, enabled: boolean){
+		provider.config.resolvers[this.identifier].enabled = enabled;
+	}
+
+	async clearCache(): Promise<void>{
+		this.cache = merge({}, Settings.defaultCache.resolvers[this.identifier as keyof ResolverCaches]) as any;
+
+		await this.saveCache();
+	}
+
+	saveConfig(): Promise<void>{
+		return this.state.settings.writeConfig();
+	}
+
+	saveCache(): Promise<void>{
+		return this.state.settings.writeCache();
+	}
+
+	abstract test(appId: number): Promise<boolean>;
+
+	abstract resolve(appId: number): Promise<ID | undefined>;
+
+	icon?: ReactNode;
+}
+
+export abstract class ModuleResolver<
+	Identifier extends ResolverIdentifier,
+	Mod extends Module<any, any, any>>
+		extends Resolver<Identifier>{
+
+	constructor(public readonly moduleIdentifier: Mod['identifier'], state: MetaDeckState){
+		super(state);
+	}
+
+	apply(_appId: number, _data: Mod['data'][number]): Promise<void> {
+		return Promise.resolve();
+	}
+}

@@ -1,0 +1,197 @@
+import { StoreCategory, type MetadataData } from "../../../Interfaces";
+import Logger from "../../../logger";
+import { getCurrentLanguage, t } from "../../../useTranslations";
+import { type FuzzySearchMetadataProviderConfig, type FuzzySearchMetadataProviderCache, FuzzySearchMetadataProvider } from "./FuzzySearchMetadataProvider";
+import { distanceWithLimit, fetchNoCorsLegacyTimeout, removeWhitespacesAndPuctuation } from "../../../util";
+import type { Company, Game, GameMode, InvolvedCompany, ExternalGame, ReleaseDate} from "igdb-api-types";
+import { SteamMetadataProvider } from "./SteamMetadataProvider";
+import { SiIgdb } from "react-icons/si";
+import { distance } from "fastest-levenshtein";
+
+export interface LizardByteGameDBMetadataProviderConfig extends FuzzySearchMetadataProviderConfig{
+	
+}
+
+export interface LizardByteGameDBMetadataProviderCache extends FuzzySearchMetadataProviderCache{
+	
+}
+
+// IGDB-like
+// https://github.com/LizardByte/GameDB
+// DO NOT use fetchNoCors because LizardByte's website hangs, so we need a hard timeout
+export class LizardByteGameDBMetadataProvider extends FuzzySearchMetadataProvider<"lizardbyte">{
+	identifier = "lizardbyte" as const;
+	title = t("providerMetadataLizardByteGameDB");
+
+	logger = new Logger(this.identifier);
+
+	// DEV: maybe cache buckets?
+	private _missingBucketsCache = new Set<string>();
+	
+	get steamProvider(): SteamMetadataProvider{
+		return this.module.providers.find(p => p instanceof SteamMetadataProvider)!;
+	}
+
+	override async mount(){
+		this._missingBucketsCache.clear();
+	}
+
+	private async fetchBucket(bucket: string): Promise<[string, { name: string; }][]>{
+		if(this._missingBucketsCache.has(bucket))
+			return [];
+
+		let response = await fetchNoCorsLegacyTimeout(`https://app.lizardbyte.dev/GameDB/buckets/${bucket}.json`);
+		if(response.ok)
+			return Object.entries(await response.json());
+		else{
+			this._missingBucketsCache.add(bucket);
+			return [];
+		}
+	}
+
+	protected async search(title: string): Promise<MetadataData[]>{
+		if(!title?.length)
+			return [];
+
+		let result: [string, { name: string; }][] = [];
+
+		// Retrieve the first two letters to search for the title first, based on these rules:
+		// - 2 alphanumeric ascii chars: regular search <aa>.json
+		// - 1 alphanumeric ascii char + 1 non-alphanumeric ascii char (-.#[@): first char search <a>.json
+		// - 1st or 2nd non-ascii chars: @.json
+		let bucket: string;
+		let firstChar = title.toLowerCase().charCodeAt(0);
+		let secondChar = title.length > 1 ? title.toLowerCase().charCodeAt(1) : undefined;
+		if(firstChar >= 32 && firstChar <= 126 && (!secondChar || (secondChar >= 32 && secondChar <= 126))){
+			if (secondChar &&
+				((firstChar >= 30 && firstChar <= 39) || (firstChar >= 97 && firstChar <= 122)) &&
+				((secondChar >= 30 && secondChar <= 39) || (secondChar >= 97 && secondChar <= 122))){
+
+				bucket = title.substring(0, 2).toLowerCase();
+			}
+			else
+				bucket = title.charAt(0).toLowerCase();
+		}
+		else
+			bucket = "@";
+
+		result.push(...await this.fetchBucket(bucket));
+
+		// Try searching the localized buckets too
+		let strippedTitle = removeWhitespacesAndPuctuation(title).substring(0, 2).toLowerCase();
+		if(strippedTitle.length === 2){
+			const knownLocalizedBuckets = [ 'eu', 'ja-jp', 'ko-kr' ];
+			for(let locBucket of knownLocalizedBuckets){
+				result.push(...await this.fetchBucket(`localized/${locBucket}/${strippedTitle}`));
+			}
+		}
+
+		this.logger.debug(`Results for ${title}:`, result);
+
+		// DEV: implement alternative titles search when ready
+		// https://github.com/orgs/LizardByte/discussions/1103
+
+		if(!result.length)
+			return [];
+		
+		// Search with double the fuzziness to retrieve them all, they will be filtered later
+		const closest_names = distanceWithLimit(this.fuzziness * 2, title, result.map(e => e[1].name));
+		// Take max 10 results sorted by distance (since we might have different regions)
+		title = title.toLowerCase(); // Lowercase for efficiency
+		let results = result
+			.filter(e => closest_names.includes(e[1].name))
+			.sort((a, b) => distance(title, a[1].name.toLowerCase()) - distance(title, b[1].name.toLowerCase()))
+			.slice(0, 10);
+
+		// Retrieve just titles, then we'll query everything
+		return results.map(([id, entry]) => ({
+			id: id,
+			title: entry.name,
+
+			// Will enrich later
+			description: '',
+
+			store_categories: []
+		}));
+	}
+
+	protected override async enrichMetadataForGame(_appId: number, game: MetadataData): Promise<void> {
+		if(game.description)
+			return;
+		
+		const response = await fetchNoCorsLegacyTimeout(`https://app.lizardbyte.dev/GameDB/games/${game.id}.json`);
+		if (!response.ok){
+			game.description = t("noDescription"); // To not enrich again
+			return;
+		}
+
+		let gameR: Game = JSON.parse(await response.text());
+
+		let dates = gameR.release_dates?.map(d => (d as ReleaseDate).date!).filter(d => !!d);
+		if(dates?.length)
+			game.release_date = new Date(Math.min(...dates) * 1000).toISOString();
+
+		// If we have a steam id we query that first to get more accurate results
+		if(gameR.external_games?.some(g => typeof g !== 'number' && (g as any).external_game_source?.id === 1) && this.steamProvider.enabled){
+			let steam = await this.steamProvider.getAppMetadata(
+				parseInt((gameR.external_games?.find(g => typeof g !== 'number' && (g as any).external_game_source?.id === 1) as ExternalGame)?.uid ?? '0', 10));
+			if(steam){
+				steam.release_date = game.release_date;
+
+				Object.assign(game, steam);
+
+				game.description ??= t("noDescription"); // To not enrich again
+				return;
+			}
+		}
+		
+		game.description = (gameR.summary ?? gameR.storyline) || t("noDescription");
+		game.matches_user_language = getCurrentLanguage() === "en";
+
+		game.rating = gameR.aggregated_rating;
+		if(gameR.involved_companies?.some(c => typeof c !== 'number' && typeof c.company !== 'number' && c.company?.name && c.developer)){
+			game.developers = gameR.involved_companies
+				.filter(c => typeof c !== 'number' && typeof c.company !== 'number' && c.developer)
+				.map(c => ({ name: ((c as InvolvedCompany).company as Company).name!, url: '' }));
+		}
+		if(gameR.involved_companies?.some(c => typeof c !== 'number' && typeof c.company !== 'number' && c.company?.name && !c.developer)){
+			game.publishers = gameR.involved_companies
+				.filter(c => typeof c !== 'number' && typeof c.company !== 'number' && !c.developer)
+				.map(c => ({ name: ((c as InvolvedCompany).company as Company).name!, url: '' }));
+		}
+
+		const gameModesMatching: Record<number, StoreCategory> = {
+			1: StoreCategory.SinglePlayer,
+			2: StoreCategory.MultiPlayer,
+			3: StoreCategory.CoOp,
+			4: StoreCategory.SplitScreen,
+			5: StoreCategory.MMO
+		};
+		if(gameR.game_modes?.some(m => typeof m !== 'number' && gameModesMatching[m.id])){
+			game.store_categories = gameR.game_modes
+				.map(m => gameModesMatching[(m as GameMode).id])
+				.filter(m => m);
+		}
+
+		if(gameR.multiplayer_modes?.length){
+			game.store_categories ??= [];
+			for(let multiplayerMode of gameR.multiplayer_modes){
+				if(typeof multiplayerMode === 'number')
+					continue;
+				
+				if(multiplayerMode.onlinecoop)
+					game.store_categories.push(StoreCategory.OnlineCoOp);
+				if(multiplayerMode.offlinecoop)
+					game.store_categories.push(StoreCategory.LocalCoOp);
+				if(multiplayerMode.splitscreen || multiplayerMode.splitscreenonline)
+					game.store_categories.push(StoreCategory.SplitScreen);
+				if(multiplayerMode.onlinecoop || multiplayerMode.splitscreenonline)
+					game.store_categories.push(StoreCategory.OnlineMultiPlayer);
+				if(multiplayerMode.offlinecoop || multiplayerMode.lancoop || multiplayerMode.splitscreen)
+					game.store_categories.push(StoreCategory.LocalMultiPlayer);
+			}
+		}
+	}
+
+	override icon = <SiIgdb/>;
+}
