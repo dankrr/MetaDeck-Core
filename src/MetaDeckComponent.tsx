@@ -221,6 +221,7 @@ const ModulesList: FC = () => {
 
 export const MetaDeckComponent: FC = () => {
 	const { loadingData, settings } = useMetaDeckState();
+	const checkpoint = settings.cacheData.metadataCheckpoint;
 	const t = useTranslations();
 	const pending = Object.values(metadataScanState(settings.cacheData.metadataScan, settings.cacheData.lastScan).pending);
 	const report = settings.cacheData.lastScan;
@@ -236,11 +237,12 @@ export const MetaDeckComponent: FC = () => {
 						<SettingsButton />
 					</PanelSectionRow>
 					<PanelSectionRow>
-						<RefreshButton mode="quick" label={t("scanQuick")} />
+						<RefreshButton mode="quick" label={t("scanQuick")} disabled={!!checkpoint} />
 					</PanelSectionRow>
-					<PanelSectionRow><RefreshButton mode="full" label={t("scanFull")} /></PanelSectionRow>
-					<PanelSectionRow><RefreshButton mode="retry" label={t("scanRetry") + " (" + pending.length + ")"} disabled={!pending.length} /></PanelSectionRow>
-					<PanelSectionRow><RefreshButton mode="achievements" label={t("scanAchievements")} />
+					{checkpoint && <PanelSectionRow><RefreshButton mode="resume" label={t("scanResume") + " (" + checkpoint.completed.length + "/" + checkpoint.selected.length + ")"} /></PanelSectionRow>}
+					<PanelSectionRow><RefreshButton mode="full" label={t("scanFull")} disabled={!!checkpoint} /></PanelSectionRow>
+					<PanelSectionRow><RefreshButton mode="retry" label={t("scanRetry") + " (" + pending.length + ")"} disabled={!pending.length || !!checkpoint} /></PanelSectionRow>
+					<PanelSectionRow><RefreshButton mode="achievements" label={t("scanAchievements")} disabled={!!checkpoint} />
 					</PanelSectionRow>
                     <PanelSectionRow>
                         <Field label={t("scanLast")} description={report ? [new Date(report.finishedAt ?? report.startedAt).toLocaleString() + (report.mode ? " · " + report.mode : ""), ...(report.interrupted ? [report.interrupted] : []), ...report.modules.map(m => m.module + ": " + m.passed + " " + t("scanPassed") + " · " + m.failures.length + " " + t("scanFailed") + " · " + m.noMatch + " " + t("scanNoMatch"))].join("\n") : t("scanNone")} />
@@ -249,7 +251,7 @@ export const MetaDeckComponent: FC = () => {
                     {current > 0 && <PanelSectionRow><ButtonItem onClick={() => setPage(current - 1)}>{t("scanPrevious")}</ButtonItem></PanelSectionRow>}
                     {(current + 1) * pageSize < pending.length && <PanelSectionRow><ButtonItem onClick={() => setPage(current + 1)}>{t("scanNext")}</ButtonItem></PanelSectionRow>}
 					<PanelSectionRow>
-						<CacheButton />
+						{!checkpoint && <CacheButton />}
 					</PanelSectionRow>
 				</>
 			}

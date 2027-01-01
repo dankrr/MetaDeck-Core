@@ -18,11 +18,12 @@ export type ConfigData = {
 	resolvers: ResolverConfigs;
 }
 
-import type { ScanReport, MetadataScanState } from "./scanReport";
+import type { ScanReport, MetadataScanState, MetadataCheckpoint } from "./scanReport";
 
 export type CacheData = {
 	lastScan?: ScanReport;
 	metadataScan?: MetadataScanState;
+	metadataCheckpoint?: MetadataCheckpoint;
 	version: string; // Plugin version
 	modules: ModuleCaches;
 	resolvers: ResolverCaches;
@@ -57,6 +58,7 @@ export class Settings
 	private readonly logger: Logger;
 
 	private readonly packet_size: number = 8000; // chars
+	private readonly cache_packet_size: number = 64000; // chars
 
 	static readonly defaultConfig: ConfigData = {
 		version: version,
@@ -476,7 +478,7 @@ export class Settings
 				let sleep_ms = 2000;
 				let length: number;
 				do{
-					length = await call<[number], number>("start_read_cache", this.packet_size);
+					length = await call<[number], number>("start_read_cache", this.cache_packet_size);
 					if(length < 0){
 						this.logger.debug("Cache read/write already in progress, retrying", retry);
 						retry++;
@@ -495,6 +497,7 @@ export class Settings
 			}
 			catch(e){
 				this.logger.error("Error while reading cache", e);
+				throw e;
 			}
 
 			let savedData: CacheData = JSON.parse(buffer || "{}");
@@ -576,7 +579,7 @@ export class Settings
 			const start = systemClock.getTimeMs();
 
 			const buffer = JSON.stringify(this.cacheData);
-			const chunks = Math.ceil(buffer.length / this.packet_size);
+			const chunks = Math.ceil(buffer.length / this.cache_packet_size);
 
 			// If false is returned we are already reading or writing (probably a plugin reload)
 			let retry = 0;
@@ -592,7 +595,7 @@ export class Settings
 			}
 
 			for (let i = 0; i < chunks; i++){
-				const data = buffer.slice(i * this.packet_size, (i + 1) * this.packet_size);
+				const data = buffer.slice(i * this.cache_packet_size, (i + 1) * this.cache_packet_size);
 				await call<[number, string], void>("write_cache", i, data);
 			}
 

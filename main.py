@@ -13,22 +13,122 @@ import mmap
 import re
 import logging
 import math
+import sqlite3
+import tempfile
+from contextlib import closing
+from logging.handlers import RotatingFileHandler
 from helpers import get_ssl_context # type: ignore
 
-logging.basicConfig(
-	filename="/tmp/metadeck.log",
-	format='[MetaDeck] %(asctime)s %(levelname)s %(message)s',
-	filemode='w+',
-	force=True
-)
+handler = RotatingFileHandler("/tmp/metadeck.log", maxBytes=256 * 1024, backupCount=1)
+handler.setFormatter(logging.Formatter("[MetaDeck] %(asctime)s %(levelname)s %(message)s"))
+logging.basicConfig(handlers=[handler], level=logging.INFO, force=True)
 logger = logging.getLogger()
-logger.setLevel(logging.DEBUG)  # can be changed to logging.DEBUG for debugging issues
 
 SFO_MAGIC = b"\x00\x50\x53\x46" # PSF
 
 GDFX_MAGIC = b"MICROSOFT*XBOX*MEDIA"
 SECTOR_SIZE = 2048
 BASE_SECTOR = 0x20
+
+def atomic_json(path, value):
+    directory = os.path.dirname(path)
+    fd, temporary = tempfile.mkstemp(prefix=".metadeck-", dir=directory)
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(value, f, separators=(",", ":"), ensure_ascii=True)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temporary, path)
+        dirfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            os.fsync(dirfd)
+        finally:
+            os.close(dirfd)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def checkpoint_path():
+    return os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "metadata-resume.sqlite")
+
+
+def checkpoint_db():
+    path = checkpoint_path()
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o600)
+    os.close(fd)
+    os.chmod(path, 0o600)
+    con = sqlite3.connect(path)
+    con.execute("PRAGMA synchronous=FULL")
+    con.execute("CREATE TABLE IF NOT EXISTS scan (id TEXT PRIMARY KEY, mode TEXT NOT NULL, sealed INTEGER NOT NULL)")
+    con.execute("CREATE TABLE IF NOT EXISTS plan (appid INTEGER PRIMARY KEY)")
+    con.execute("CREATE TABLE IF NOT EXISTS results (appid INTEGER PRIMARY KEY, payload TEXT NOT NULL)")
+    return con
+
+
+def remove_checkpoint(scan_id):
+    if not os.path.exists(checkpoint_path()):
+        return
+    with closing(checkpoint_db()) as db, db:
+        row = db.execute("SELECT id FROM scan").fetchone()
+        if not row or row[0] != scan_id:
+            return
+        db.execute("DELETE FROM results")
+        db.execute("DELETE FROM plan")
+        db.execute("DELETE FROM scan")
+    os.unlink(checkpoint_path())
+
+
+def replay_checkpoint(cache):
+    if not os.path.exists(checkpoint_path()):
+        return cache
+    with closing(checkpoint_db()) as db, db:
+        row = db.execute("SELECT id, mode, sealed FROM scan").fetchone()
+        if not row or not row[2]:
+            return cache
+        scan_id, mode, _ = row
+        # If a completed scan was atomically saved before deletion, ignore the old journal.
+        if cache.get("lastScan", {}).get("startedAt") == scan_id and cache["lastScan"].get("finishedAt") and not cache["lastScan"].get("interrupted"):
+            db.execute("DELETE FROM results")
+            db.execute("DELETE FROM plan")
+            db.execute("DELETE FROM scan")
+            cache.pop("metadataCheckpoint", None)
+            return cache
+        selected = [r[0] for r in db.execute("SELECT appid FROM plan ORDER BY appid")]
+        mod = cache.setdefault("modules", {}).setdefault("metadata", {})
+        data = mod.setdefault("data", {})
+        providers = mod.setdefault("data_providers", {})
+        had_state = "metadataScan" in cache
+        state = cache.setdefault("metadataScan", {"fingerprints": {}, "unmatchedCheckedAt": {}, "pending": {}})
+        # A pre-checkpoint cache might still have the previous scan's failed items.
+        if not had_state:
+            for m in cache.get("lastScan", {}).get("modules", []):
+                if m.get("module") == "metadata":
+                    for f in m.get("failures", []):
+                        state.setdefault("pending", {}).setdefault(str(f["appId"]), f)
+        completed = []
+        for appid, raw in db.execute("SELECT appid,payload FROM results ORDER BY appid"):
+            entry = json.loads(raw)
+            key = str(appid)
+            if entry.get("hasCache"):
+                data[key] = entry.get("data")
+                if entry.get("provider"):
+                    providers[key] = entry["provider"]
+                else:
+                    providers.pop(key, None)
+            if entry.get("failure"):
+                state["pending"][key] = entry["failure"]
+            else:
+                state["pending"].pop(key, None)
+                state["fingerprints"][key] = entry["fingerprint"]
+                if entry["matched"]:
+                    state["unmatchedCheckedAt"].pop(key, None)
+                else:
+                    state["unmatchedCheckedAt"][key] = entry["checkedAt"]
+            completed.append({"appId": appid, "matched": entry["matched"], "failure": entry.get("failure")})
+        cache["metadataCheckpoint"] = {"startedAt": scan_id, "mode": mode, "selected": selected, "completed": completed}
+    return cache
+
 
 class Plugin:
 
@@ -77,11 +177,11 @@ class Plugin:
 			Plugin.config_chunks = 0
 			config = json.loads(Plugin.config_buffer)
 			Plugin.config_buffer = ""
-			with open(os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json"), "w", opener=lambda path, flags: os.open(path, flags, 0o600)) as f:
-				json.dump(config, f, indent="\t")
+			atomic_json(os.path.join(decky.DECKY_PLUGIN_SETTINGS_DIR, "settings.json"), config)
 
 	cache_buffer: str = ""
 	cache_chunks: int = 0
+	cache_write_parts: list[str] = []
 	cache_packet_size: int = 1000
 
 	async def start_read_cache(self, packet_size = 1000) -> int:
@@ -93,14 +193,17 @@ class Plugin:
 		Plugin.cache_packet_size = packet_size
 
 		path = os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache.json")
-		if not os.path.isfile(path):
+		if os.path.isfile(path):
+			with open(path, "r") as f:
+				cache = json.load(f)
+		else:
+			cache = {}
+		cache = replay_checkpoint(cache)
+		if not cache:
 			return 0
-
-		with open(path, "r") as f:
-			cache = json.load(f)
-			Plugin.cache_buffer = json.dumps(cache)
-			Plugin.cache_chunks = math.ceil(len(Plugin.cache_buffer) / float(Plugin.cache_packet_size))
-			return Plugin.cache_chunks
+		Plugin.cache_buffer = json.dumps(cache, separators=(",", ":"))
+		Plugin.cache_chunks = math.ceil(len(Plugin.cache_buffer) / float(Plugin.cache_packet_size))
+		return Plugin.cache_chunks
 
 	async def read_cache(self, chunk) -> str:
 		if chunk < Plugin.cache_chunks - 1:
@@ -115,18 +218,57 @@ class Plugin:
 		if Plugin.cache_chunks != 0:
 			return False
 
-		Plugin.cache_buffer = ""
+		Plugin.cache_write_parts = []
 		Plugin.cache_chunks = chunks
 		return True
 
 	async def write_cache(self, chunk, data) -> None:
-		Plugin.cache_buffer += data
-		if chunk >= Plugin.cache_chunks - 1:
+		if chunk != len(Plugin.cache_write_parts) or Plugin.cache_chunks <= 0:
 			Plugin.cache_chunks = 0
-			cache = json.loads(Plugin.cache_buffer)
-			Plugin.cache_buffer = ""
-			with open(os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache.json"), "w") as f:
-				json.dump(cache, f, indent="\t")
+			Plugin.cache_write_parts = []
+			raise ValueError("Cache chunks out of order")
+		Plugin.cache_write_parts.append(data)
+		if chunk >= Plugin.cache_chunks - 1:
+			try:
+				cache = json.loads("".join(Plugin.cache_write_parts))
+				atomic_json(os.path.join(decky.DECKY_PLUGIN_RUNTIME_DIR, "cache.json"), cache)
+			finally:
+				Plugin.cache_chunks = 0
+				Plugin.cache_write_parts = []
+
+	async def begin_metadata_checkpoint(self, scan_id, mode):
+		if mode not in ("full", "quick", "retry"):
+			raise ValueError("Invalid metadata scan mode")
+		with closing(checkpoint_db()) as db, db:
+			old = db.execute("SELECT id, sealed FROM scan").fetchone()
+			if old and old[1]:
+				raise RuntimeError("Resume the existing scan first")
+			db.execute("DELETE FROM results")
+			db.execute("DELETE FROM plan")
+			db.execute("DELETE FROM scan")
+			db.execute("INSERT INTO scan VALUES (?,?,0)", (scan_id, mode))
+
+	async def checkpoint_plan(self, scan_id, ids, seal=False):
+		with closing(checkpoint_db()) as db, db:
+			if db.execute("SELECT id FROM scan WHERE sealed=0").fetchone() != (scan_id,):
+				raise RuntimeError("Checkpoint plan is not writable")
+			db.executemany("INSERT OR IGNORE INTO plan VALUES (?)", ((int(i),) for i in ids))
+			if seal:
+				db.execute("UPDATE scan SET sealed=1 WHERE id=?", (scan_id,))
+
+	async def checkpoint_results(self, scan_id, entries):
+		with closing(checkpoint_db()) as db, db:
+			if db.execute("SELECT id FROM scan WHERE sealed=1").fetchone() != (scan_id,):
+				raise RuntimeError("Checkpoint no longer matches")
+			for entry in entries:
+				appid = int(entry["appId"])
+				if not db.execute("SELECT 1 FROM plan WHERE appid=?", (appid,)).fetchone():
+					raise ValueError("Unexpected game in checkpoint")
+				db.execute("INSERT OR REPLACE INTO results VALUES (?,?)", (appid, json.dumps(entry, separators=(",", ":"))))
+
+	async def finish_metadata_checkpoint(self, scan_id):
+		remove_checkpoint(scan_id)
+
 
 	async def file_size(self, path: str) -> int:
 		if os.path.exists(path):

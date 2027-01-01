@@ -1,4 +1,5 @@
-import { scanFailureReason, metadataFingerprint, metadataScanState, selectMetadataApps, type ScanMode, type ScanReport, type ModuleScanReport } from "./scanReport";
+import { call } from "@decky/api";
+import { scanFailureReason, metadataFingerprint, metadataScanState, selectMetadataApps, checkpointReport, checkpointRemaining, networkFailure, type CheckpointEntry, type ScanMode, type ScanReport, type ModuleScanReport } from "./scanReport";
 import {createContext, FC, PropsWithChildren, useContext, useEffect, useState} from "react";
 import {Settings} from "./settings";
 import {t} from "./useTranslations";
@@ -482,6 +483,7 @@ export class MetaDeckState implements AsyncMountable{
 	async refresh(mode?: ScanMode): Promise<void>
 	{
 		if (this.loadingData.loading) return;
+		if (mode && mode !== "achievements") return this.refreshCheckpoint(mode);
 		const report: ScanReport = {mode, startedAt: new Date().toISOString(), modules: []};
 		this.loadingData.activeScan = report;
 		const modules = (Object.values(this.modules) as Module<any, any, any>[]).filter(mod => mod.isValid && (!mode || mod.identifier === (mode === "achievements" ? "achievements" : "metadata")));
@@ -495,8 +497,7 @@ export class MetaDeckState implements AsyncMountable{
 		try {
 			await this.settings.runInDisabledSaveState(async () => {
 				for (const module of modules) {
-					const metadataMode = mode !== undefined && mode !== "achievements" && module.identifier === "metadata";
-					const selected = metadataMode ? selectMetadataApps(mode!, module.apps, metadataState, fingerprint, id => module.hasCachedData(id), id => module.hasData(id), Date.now()) : module.apps;
+					const selected = module.apps;
 					const result: ModuleScanReport = {module: module.identifier, total: new Set(selected).size, passed: 0, noMatch: 0, failures: []};
 					report.modules.push(result);
 					this.loadingData.module = module.identifier;
@@ -506,7 +507,7 @@ export class MetaDeckState implements AsyncMountable{
 						progress.total = result.total;
 						progress.processed = 0;
 					}
-					await module.refresh(result, selected, metadataMode, module.identifier === "metadata" ? (id, failure, matched) => {
+					await module.refresh(result, selected, false, module.identifier === "metadata" ? (id, failure, matched) => {
 						if (failure) metadataState.pending[id] = failure;
 						else {
 							delete metadataState.pending[id];
@@ -544,6 +545,127 @@ export class MetaDeckState implements AsyncMountable{
 			}
 		}
 	}
+
+    // Metadata-only scans use a durable, bounded-by-library journal. Achievement refresh
+    // retains its original entry point and never writes this checkpoint.
+    async refreshCheckpoint(mode: Exclude<ScanMode, "achievements">): Promise<void> {
+        const cache = this.settings.cacheData;
+        const module = this.modules.metadata;
+        if (!module?.isValid || this.loadingData.loading) return;
+        let checkpoint = cache.metadataCheckpoint;
+        if (checkpoint && mode !== "resume") return;
+        if (!checkpoint && mode === "resume") return;
+        const metadataState = metadataScanState(cache.metadataScan, cache.lastScan);
+        cache.metadataScan = metadataState;
+        const fingerprint = (id: number) => metadataFingerprint(appStore.GetAppOverviewByAppID(id)?.display_name ?? "");
+        const eligible = module.apps;
+        let paused = false, networkStreak = 0, lastFlush = Date.now();
+        let batch: CheckpointEntry[] = [];
+        let outstanding = Promise.resolve();
+        let transient: CheckpointEntry[] = [];
+        const flush = async () => {
+            if (!batch.length) return outstanding;
+            const rows = batch; batch = []; lastFlush = Date.now();
+            outstanding = outstanding.then(async () => {
+                await call<[string, CheckpointEntry[]], void>("checkpoint_results", checkpoint!.startedAt, rows);
+                checkpoint!.completed.push(...rows.map(row => ({appId:row.appId,matched:row.matched,failure:row.failure})));
+            });
+            return outstanding;
+        };
+        const commit = (row: CheckpointEntry) => {
+            if (row.failure) metadataState.pending[row.appId] = row.failure;
+            else {
+                delete metadataState.pending[row.appId];
+                metadataState.fingerprints[row.appId] = row.fingerprint;
+                if (row.matched) delete metadataState.unmatchedCheckedAt[row.appId];
+                else metadataState.unmatchedCheckedAt[row.appId] = row.checkedAt;
+            }
+            batch.push(row);
+        };
+        this.loadingData.loading = true;
+        this.loadingData.module = "metadata";
+        this.loadingData.total = 1;
+        this.loadingData.processed = 0;
+        let report: ScanReport | undefined;
+        try {
+            await this.settings.runInDisabledSaveState(async () => {
+                if (!checkpoint) {
+                    const selected = selectMetadataApps(mode as "full"|"quick"|"retry", eligible, metadataState, fingerprint,
+                        id=>module.hasCachedData(id), id=>module.hasData(id), Date.now());
+                    const startedAt = new Date(Math.max(Date.now(), (Date.parse(cache.lastScan?.startedAt ?? "") || 0) + 1)).toISOString();
+                    checkpoint = {startedAt,mode:mode as "full"|"quick"|"retry",selected,completed:[]};
+                    await call<[string,string],void>("begin_metadata_checkpoint", checkpoint.startedAt, checkpoint.mode);
+                    for (let i=0; i<selected.length; i+=400)
+                        await call<[string,number[],boolean],void>("checkpoint_plan",checkpoint.startedAt,selected.slice(i,i+400),false);
+                    await call<[string,number[],boolean],void>("checkpoint_plan",checkpoint.startedAt,[],true);
+                    cache.metadataCheckpoint = checkpoint;
+                }
+                const remaining = checkpointRemaining(checkpoint,eligible);
+                const result = checkpointReport(checkpoint,eligible);
+                report = {mode:checkpoint.mode,startedAt:checkpoint.startedAt,modules:[result]};
+                this.loadingData.activeScan = report;
+                const progress = this.loadingData.currentModule;
+                if (progress) {progress.total = result.total;progress.processed = result.total-remaining.length;progress.error=undefined;}
+                await module.refresh(result, remaining, true, async (id,failure,matched) => {
+                    const row: CheckpointEntry = {appId:id,matched,failure,fingerprint:fingerprint(id),checkedAt:Date.now(),
+                        hasCache:module.hasCachedData(id),data:module.data[id] ?? module.notCachedData[id] ?? null,provider:module.dataProviders[id]};
+                    // Consecutive connectivity failures do not become completed work.
+                    // Ordinary per-game or provider errors still use the retry queue.
+                    if ((typeof navigator !== "undefined" && navigator.onLine === false) && !matched) {
+                        paused = true;
+                        transient.push(row);
+                    } else if (networkFailure(failure)) {
+                        transient.push(row);
+                        if (++networkStreak >= 4) paused = true;
+                    } else {
+                        if (!paused) { for (const entry of transient) commit(entry); transient=[]; }
+                        networkStreak=0;
+                        commit(row);
+                    }
+                    if (batch.length >= 8 || Date.now()-lastFlush >= 15000) await flush();
+                }, () => {
+                    if (typeof navigator !== "undefined" && navigator.onLine === false) paused=true;
+                    return paused;
+                });
+                if (!paused) for(const entry of transient) commit(entry);
+                await flush();
+            });
+            if (!checkpoint || !report) throw new Error("Scan setup did not complete");
+            const remaining = checkpointRemaining(checkpoint,eligible);
+            if (paused || remaining.length) {
+                report.modules=[checkpointReport(checkpoint,eligible)];
+                report.interrupted="Connection interrupted. Resume when online.";
+                toasterToast(t("scanPaused") + " · " + checkpoint.completed.length + "/" + checkpoint.selected.length);
+                return; // journal is durable; no whole-cache rewrite on pause.
+            }
+            report.modules=[checkpointReport(checkpoint,eligible)];
+            report.finishedAt=new Date().toISOString();
+            cache.lastScan=report;
+            delete cache.metadataCheckpoint;
+            try {
+                await this.settings.writeSettings();
+                await call<[string],void>("finish_metadata_checkpoint",checkpoint.startedAt);
+                const result = report.modules[0];
+                toasterToast(t("scanCompleted") + ": " + result.passed + " " + t("scanPassed") + " · " + result.failures.length + " " + t("scanFailed") + " · " + result.noMatch + " " + t("scanNoMatch"));
+            } catch(error) {
+                cache.metadataCheckpoint=checkpoint;
+                report.interrupted="Could not finalize cache: "+scanFailureReason(error);
+                throw error;
+            }
+        } catch(error) {
+            if (report) report.interrupted=scanFailureReason(error);
+            // The last durable batch remains valid. A resume replays only committed results.
+            console.warn("MetaDeck: metadata checkpoint interrupted",scanFailureReason(error));
+            toasterToast(t("scanInterrupted"));
+        } finally {
+            this.loadingData.activeScan=undefined;
+            this.loadingData.loading=false;
+            this.loadingData.total=0;
+            this.loadingData.processed=0;
+            if(this.loadingData.currentModule)this.loadingData.currentModule.error=undefined;
+            this.notifyUpdate();
+        }
+    }
 
 	async clear(): Promise<void>
 	{

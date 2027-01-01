@@ -25,3 +25,12 @@ Install the resulting ZIP through Decky's developer settings. Back up the origin
 ## Credits
 
 See the [upstream project](https://github.com/Xriuk/MetaDeck) and its history for original contributors and third-party tools. This fork retains the original GPL-3.0 license.
+
+### Scan recovery
+
+Metadata Full, Quick, and Retry Failed scans checkpoint completed games in a
+temporary SQLite journal. If Steam exits or the network drops, reopen MetaDeck
+and select **Resume interrupted scan**. Previously committed entries are skipped;
+up to one small, uncommitted batch may be repeated. The checkpoint is removed once
+the completed cache is atomically written. The main panel and completion toast
+show passed, failed, and unmatched counts. Achievement refreshing is separate.

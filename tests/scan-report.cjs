@@ -4,12 +4,12 @@ const vm = require('node:vm');
 const src = fs.readFileSync('dist/index.js','utf8');
 const pick = (begin,end,from=0)=>{const a=src.indexOf(begin,from);assert(a>=0,begin);const b=src.indexOf(end,a);assert(b>a,end);return src.slice(a,b)};
 const reason = pick('function scanFailureReason(', '\n}',0)+'\n}';
-const planning=src.slice(src.indexOf('const NO_MATCH_COOLDOWN_MS ='),src.indexOf('\n}',src.indexOf('function selectMetadataApps('))+2);
+const planning=src.slice(src.indexOf('const NO_MATCH_COOLDOWN_MS ='),src.indexOf('\n}',src.indexOf('function networkFailure('))+2);
 const moduleStart=src.indexOf('class Module {');
 const mod=pick('    async refetchMetadataForScan(appId) {','    async mount() {',moduleStart);
 const state=pick('    async refresh(mode) {','    async clear() {',src.indexOf('class MetaDeckState {'));
 const pool=require('es6-promise-pool');
-const ctx={Error,TypeError,SyntaxError,PromisePool:pool,appStore:{GetAppOverviewByAppID:id=>id===4?undefined:{display_name:'Game '+id}},t:x=>x,toasterToast:()=>{},console};
+const journal=[];const ctx={Error,TypeError,SyntaxError,PromisePool:pool,navigator:{onLine:true},call:async(...args)=>{journal.push(args);},appStore:{GetAppOverviewByAppID:id=>id===4?undefined:{display_name:'Game '+id}},t:x=>x,toasterToast:()=>{},console};
 vm.createContext(ctx);
 const {M,S,classify,plan,make,fingerprint}=vm.runInContext(reason+'\n'+planning+'\nclass M {\n'+mod+'\n}\nclass S {\n'+state+'\n}\n;({M,S,classify:scanFailureReason,plan:selectMetadataApps,make:metadataScanState,fingerprint:metadataFingerprint})',ctx);
 (async()=>{
@@ -34,10 +34,24 @@ let chosen=plan('quick',[1,2,3,4,5,6,6],mstate,id=>fingerprint('Game '+id),id=>i
 assert.deepEqual(Array.from(chosen),[3,5,6]);assert.deepEqual(Array.from(plan('retry',[1,2,3,4,5,6],mstate,id=>'',()=>true,()=>true,now)),[2]);
 assert.equal(mstate.pending[2].reason,'test');
 const s2=new S();s2.settings={cacheData:{lastScan:r},runInDisabledSaveState:fn=>fn(),writeSettings:async()=>{}};s2.notifyUpdate=()=>{};s2.loadingData={loading:false,currentModule:{processed:0}};
-const calls=[];const m3=new M();Object.assign(m3,{...m,state:s2,apps:[1,2,3,4,5],hasCachedData:id=>id!==5,hasData:id=>id===1,refetchMetadataForScan:async id=>{calls.push(id);return {id};}});
+const calls=[];const m3=new M();Object.assign(m3,{...m,state:s2,apps:[1,2,3,4,5],data:{},notCachedData:{},hasCachedData:id=>id!==5,hasData:id=>id===1,refetchMetadataForScan:async id=>{calls.push(id);return {id};}});
 const ra=new M();Object.assign(ra,{...m3,identifier:'achievements',apps:[99],fetchDataAsync:async()=>{throw Error('Achievements must not be scanned in metadata mode')}});
 s2.modules={metadata:m3,achievements:ra};await s2.refresh('retry');assert.deepEqual(calls,[2,4]);assert.equal(Object.keys(s2.settings.cacheData.metadataScan.pending).length,0);assert.equal(s2.settings.cacheData.lastScan.modules.length,1);
 calls.length=0;await s2.refresh('quick');assert(calls.includes(3)&&calls.includes(5));assert(!calls.includes(1));assert.equal(s2.settings.cacheData.lastScan.modules.length,1);
+// Simulate offline before any request; resume must use the same checkpoint, not restart.
+calls.length=0;ctx.navigator.onLine=false;await s2.refresh('full');
+assert(s2.settings.cacheData.metadataCheckpoint);assert.equal(calls.length,0);
+const pausedId=s2.settings.cacheData.metadataCheckpoint.startedAt;
+ctx.navigator.onLine=true;await s2.refresh('resume');
+assert.equal(s2.settings.cacheData.metadataCheckpoint,undefined);
+assert.equal(s2.settings.cacheData.lastScan.startedAt,pausedId);assert.equal(s2.settings.cacheData.lastScan.modules[0].passed,5);
+assert.equal(journal.filter(x=>x[0]==='begin_metadata_checkpoint'&&x[1]===pausedId).length,1);
+// Mid-scan connection failures: 2 successes, then network errors. On resume no completed successes repeated.
+calls.length=0;m3.apps=[1,2,3,4,5,6,7,8];m3.refetchMetadataForScan=async id=>{calls.push(id);if(id>2)throw new Error("Failed to fetch");return {id};};
+await s2.refresh('full');assert(s2.settings.cacheData.metadataCheckpoint);assert.deepEqual(Array.from(s2.settings.cacheData.metadataCheckpoint.completed.map(x=>x.appId)).sort(),[1,2]);
+calls.length=0;m3.refetchMetadataForScan=async id=>{calls.push(id);return {id};};
+await s2.refresh('resume');assert.deepEqual(calls.sort((a,b)=>a-b),[3,4,5,6,7,8]);assert.equal(s2.settings.cacheData.lastScan.modules[0].passed,8);
+console.log('PASS: offline pause, same scan resume, preserved completed work after repeated network failures');
 console.log('PASS: scan selection, migrated pending errors, cooldown, deduplication, metadata-only mode, retry recovery');
 console.log('PASS: actual compiled scan functions: per-game continuation, unique app IDs, no-match, missing overview, multiple modules, safe error classification, persistence, write failure cleanup');
 })().catch(e=>{console.error(e);process.exitCode=1});

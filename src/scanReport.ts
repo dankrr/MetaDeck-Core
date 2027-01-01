@@ -10,7 +10,7 @@ export interface ModuleScanReport {
 	noMatch: number;
 	failures: ScanFailure[];
 }
-export type ScanMode = "full" | "quick" | "retry" | "achievements";
+export type ScanMode = "full" | "quick" | "retry" | "achievements" | "resume";
 export interface ScanReport {
 	mode?: ScanMode;
 	startedAt: string;
@@ -74,4 +74,32 @@ export function selectMetadataApps(mode: ScanMode, apps: number[], state: Metada
         if (!hasData(id) || state.unmatchedCheckedAt[id] !== undefined) return now - (state.unmatchedCheckedAt[id] ?? 0) >= NO_MATCH_COOLDOWN_MS;
         return false;
     });
+}
+
+export interface MetadataCheckpoint {
+    startedAt: string;
+    mode: "full" | "quick" | "retry";
+    selected: number[];
+    completed: {appId: number; matched: boolean; failure?: ScanFailure}[];
+}
+export interface CheckpointEntry {
+    appId: number; matched: boolean; failure?: ScanFailure;
+    fingerprint: string; checkedAt: number; hasCache: boolean;
+    data?: unknown; provider?: string;
+}
+export function checkpointRemaining(checkpoint: MetadataCheckpoint, eligible: number[]): number[] {
+    const finished = new Set(checkpoint.completed.map(x => x.appId));
+    const live = new Set(eligible);
+    return checkpoint.selected.filter(id => live.has(id) && !finished.has(id));
+}
+export function checkpointReport(checkpoint: MetadataCheckpoint, eligible: number[]): ModuleScanReport {
+    const live = new Set(eligible);
+    const done = checkpoint.completed.filter(x => live.has(x.appId));
+    return {module:"metadata",total:checkpoint.selected.filter(id=>live.has(id)).length,
+        passed:done.filter(x=>!x.failure&&x.matched).length,
+        noMatch:done.filter(x=>!x.failure&&!x.matched).length,
+        failures:done.flatMap(x=>x.failure?[x.failure]:[])};
+}
+export function networkFailure(failure?: ScanFailure): boolean {
+    return !!failure && /Network request failed|Request timed out or retries exhausted/.test(failure.reason);
 }

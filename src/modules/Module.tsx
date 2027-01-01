@@ -487,23 +487,27 @@ export abstract class Module<
         }
     }
 
-	async refresh(report: ModuleScanReport, selected: number[] = this.apps, forceMetadata = false, onResult?: (id: number, failure: ScanFailure | undefined, matched: boolean) => void): Promise<void>{
+	async refresh(report: ModuleScanReport, selected: number[] = this.apps, forceMetadata = false, onResult?: (id: number, failure: ScanFailure | undefined, matched: boolean) => void | Promise<void>, shouldPause?: () => boolean): Promise<void>{
 		const self = this;
 		const apps = [...new Set(selected)];
-		report.total = apps.length;
+		report.total = Math.max(report.total, apps.length);
 		await this.state.settings.runInDisabledSaveState(async () => {
 			//@ts-ignore
 			await new PromisePool(function* () {
-				for (const appId of apps)
+				for (const appId of apps) {
+					if (shouldPause?.()) break;
 					yield self.refreshDataForApp(appId, report, forceMetadata, onResult);
+				}
 			}, 4).start();
 		});
 		await this.saveCache();
 	}
 
-	private async refreshDataForApp(appId: number, report: ModuleScanReport, forceMetadata: boolean, onResult?: (id: number, failure: ScanFailure | undefined, matched: boolean) => void): Promise<void>{
+	private async refreshDataForApp(appId: number, report: ModuleScanReport, forceMetadata: boolean, onResult?: (id: number, failure: ScanFailure | undefined, matched: boolean) => void | Promise<void>): Promise<void>{
 		const progress = this.state.loadingData.currentModule;
 		let game = "App " + appId;
+		let matched = false;
+		let failure: ScanFailure | undefined;
 		try {
 			const overview = appStore.GetAppOverviewByAppID(appId);
 			game = overview?.display_name || game;
@@ -516,12 +520,11 @@ export abstract class Module<
 			}
 			if (data) report.passed++;
 			else report.noMatch++;
-			onResult?.(appId, undefined, !!data);
+			matched = !!data;
 		} catch (error) {
 			const reason = scanFailureReason(error);
-			const failure = {appId, game, reason};
+			failure = {appId, game, reason};
 			report.failures.push(failure);
-			onResult?.(appId, failure, false);
 			this.logger.warn(`Scan failed: ${this.identifier}, ${game} (${appId}): ${reason}`);
 			if (progress) {
 				progress.game = game;
@@ -530,6 +533,7 @@ export abstract class Module<
 		} finally {
 			if (progress) progress.processed++;
 		}
+		await onResult?.(appId, failure, matched);
 	}
 
 	icon?: ReactNode;

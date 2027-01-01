@@ -1,4 +1,7 @@
 {
+	"scanResume": "Resume interrupted scan",
+	"scanPaused": "Scan paused. Resume when connected",
+	"scanInterrupted": "Scan interrupted. Check the scan panel",
 	"scanQuick": "Quick Scan (metadata)",
 	"scanFull": "Full Scan (metadata)",
 	"scanRetry": "Retry Failed",
